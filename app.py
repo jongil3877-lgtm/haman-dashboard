@@ -589,7 +589,10 @@ elif menu == "🎓 안전 교육":
         st.subheader("📝 교육 이수 확인")
         form_url = current_data["구글폼_주소"]
         if pd.isna(form_url) or str(form_url).strip() == "":
-            st.info("💡 본 교육은 현장 오프라인 서명부로 이수를 완료하는 교육입니다.")
+            if selected_month == "26년12월":
+                st.info("💡 12월 교육 이수확인용 구글폼 링크는 아직 등록되지 않았습니다.")
+            else:
+                st.info("💡 본 교육은 현장 오프라인 서명부로 이수를 완료하는 교육입니다.")
         else:
             st.write("영상을 시청하신 후 하단 버튼을 통해 구글폼 서명을 완료해 주세요.")
             st.link_button("👉 교육 이수확인 바로가기", str(form_url))
