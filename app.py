@@ -714,10 +714,10 @@ elif menu == "📦 운영 실적":
     except:
         pass
     
-    def get_safe_val(val, suffix=""):
+    def get_safe_val(val, suffix="", decimals=0):
         if pd.isna(val) or str(val).strip() == "":
             return "기록 없음"
-        return f"{val:,.0f} {suffix}".strip()
+        return f"{val:,.{decimals}f} {suffix}".strip()
 
     def get_dual_delta_val(col_name):
         c_val = curr[col_name]
@@ -743,13 +743,13 @@ elif menu == "📦 운영 실적":
     with c1:
         st.metric(label="💰 총 매출", value=get_safe_val(curr['매출(만원)'], "만원"), delta=get_dual_delta_val('매출(만원)'))
     with c2:
-        st.metric(label="📤 O/B 물동량 (CBM)", value=get_safe_val(curr['O/B']), delta=get_dual_delta_val('O/B'))
+        st.metric(label="📤 O/B 물동량 (CBM)", value=get_safe_val(curr['O/B'], decimals=1), delta=get_dual_delta_val('O/B'))
     with c3:
-        st.metric(label="📥 I/B 물동량 (CBM)", value=get_safe_val(curr['I/B']), delta=get_dual_delta_val('I/B'))
+        st.metric(label="📥 I/B 물동량 (CBM)", value=get_safe_val(curr['I/B'], decimals=1), delta=get_dual_delta_val('I/B'))
     with c4:
         st.metric(label="🚘 BMPR 물동량 (QTY)", value=get_safe_val(curr['BMPR']), delta=get_dual_delta_val('BMPR'))
     with c5:
-        st.metric(label="📦 HPC 합계 (CBM)", value=get_safe_val(curr['HPC 합계']), delta=get_dual_delta_val('HPC 합계'))
+        st.metric(label="📦 HPC 합계 (CBM)", value=get_safe_val(curr['HPC 합계'], decimals=1), delta=get_dual_delta_val('HPC 합계'))
     if pd.notna(curr['HPC 합계']) and (pd.isna(curr['O/B']) or pd.isna(curr['I/B'])):
         st.caption('HPC 합계만 확정된 월입니다. O/B·I/B 세부 물량은 미등록 상태입니다.')
 
