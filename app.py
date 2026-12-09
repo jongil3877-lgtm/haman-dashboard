@@ -250,10 +250,13 @@ def load_sales_data():
     if '연월' in df.columns:
         df['연월'] = df['연월'].apply(fix_date)
     
-    cols = ["매출(만원)", "O/B", "I/B", "BMPR"]
+    cols = ["매출(만원)", "O/B", "I/B", "BMPR", "HPC 합계"]
     for c in cols:
-        if c in df.columns:
-            df[c] = pd.to_numeric(df[c].astype(str).str.replace(',', '').str.strip(), errors='coerce')
+        if c not in df.columns:
+            df[c] = float("nan")
+        df[c] = pd.to_numeric(df[c].astype(str).str.replace(',', '').str.strip(), errors='coerce')
+    # Use explicit totals when supplied; otherwise require both O/B and I/B.
+    df["HPC 합계"] = df["HPC 합계"].fillna(df["O/B"] + df["I/B"])
             
     valid_ym = [str(x) for x in df['연월'].dropna() if '-' in str(x)]
     years = sorted(list(set([int(x.split('-')[0]) for x in valid_ym])))
@@ -661,7 +664,7 @@ elif menu == "📦 운영 실적":
         else:
             pass 
     
-    valid_sales_month_df = sales_df.dropna(how='all', subset=['매출(만원)', 'O/B', 'I/B', 'BMPR'])
+    valid_sales_month_df = sales_df.dropna(how='all', subset=['매출(만원)', 'O/B', 'I/B', 'BMPR', 'HPC 합계'])
     raw_month_list = valid_sales_month_df['연월'].dropna().unique().tolist()
     valid_months = [m for m in raw_month_list if '-' in str(m) and len(str(m).split('-')) == 2 and str(m).split('-')[0].isdigit() and int(str(m).split('-')[0]) >= 2000]
     valid_months.sort(reverse=True)
@@ -678,7 +681,7 @@ elif menu == "📦 운영 실적":
 
     if not valid_months:
         valid_months = ["2025-01"]
-        sales_df = pd.DataFrame([{"연월": "2025-01", "매출(만원)": None, "O/B": None, "I/B": None, "BMPR": None}])
+        sales_df = pd.DataFrame([{"연월": "2025-01", "매출(만원)": None, "O/B": None, "I/B": None, "BMPR": None, "HPC 합계": None}])
         default_idx = 0
 
     selected_ym = st.selectbox(
@@ -736,7 +739,7 @@ elif menu == "📦 운영 실적":
 
     st.markdown(f"**📌 {format_korean_ym(selected_ym)} 실적 요약 (전월 및 전년 동월 대비)**")
     
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     with c1:
         st.metric(label="💰 총 매출", value=get_safe_val(curr['매출(만원)'], "만원"), delta=get_dual_delta_val('매출(만원)'))
     with c2:
@@ -745,6 +748,10 @@ elif menu == "📦 운영 실적":
         st.metric(label="📥 I/B 물동량 (CBM)", value=get_safe_val(curr['I/B']), delta=get_dual_delta_val('I/B'))
     with c4:
         st.metric(label="🚘 BMPR 물동량 (QTY)", value=get_safe_val(curr['BMPR']), delta=get_dual_delta_val('BMPR'))
+    with c5:
+        st.metric(label="📦 HPC 합계 (CBM)", value=get_safe_val(curr['HPC 합계']), delta=get_dual_delta_val('HPC 합계'))
+    if pd.notna(curr['HPC 합계']) and (pd.isna(curr['O/B']) or pd.isna(curr['I/B'])):
+        st.caption('HPC 합계만 확정된 월입니다. O/B·I/B 세부 물량은 미등록 상태입니다.')
 
     st.markdown("<br>", unsafe_allow_html=True)
     
@@ -765,7 +772,7 @@ elif menu == "📦 운영 실적":
     </head>
     <body>
         <h2>RKG 함안센터 종합 운영 실적 보고서</h2>
-        {sales_df.dropna(how='all', subset=['매출(만원)', 'O/B', 'I/B', 'BMPR']).to_html(index=False, escape=False)}
+        {sales_df.dropna(how='all', subset=['매출(만원)', 'O/B', 'I/B', 'BMPR', 'HPC 합계']).to_html(index=False, escape=False)}
     </body>
     </html>
     """
@@ -798,10 +805,10 @@ elif menu == "📦 운영 실적":
             st.info("해당 데이터가 없습니다.")
 
     with tab_vol:
-        st.markdown("#### 🔹 전체 [O/B & I/B 물동량] 추이")
-        valid_v = sales_df.dropna(subset=['O/B', 'I/B'], how='all')
+        st.markdown("#### 🔹 전체 [HPC 합계 · O/B · I/B] 추이")
+        valid_v = sales_df.dropna(subset=['O/B', 'I/B', 'HPC 합계'], how='all')
         if not valid_v.empty:
-            fig_v = px.line(valid_v, x="연월_표시", y=["O/B", "I/B"], markers=True, color_discrete_sequence=['#1e3b82', '#0d9488'], template="plotly_white")
+            fig_v = px.line(valid_v, x="연월_표시", y=["O/B", "I/B", "HPC 합계"], markers=True, color_discrete_sequence=['#1e3b82', '#0d9488', '#64748b'], template="plotly_white")
             fig_v.update_traces(mode="lines+markers+text", textposition="top center", texttemplate='%{y:,.0f}', connectgaps=False)
             fig_v.update_layout(xaxis_title="연월", yaxis_title="물동량 (CBM)", legend_title_text='구분', xaxis_tickangle=-45, margin=dict(t=30, b=10, l=10, r=10))
             st.plotly_chart(fig_v, use_container_width=True)
