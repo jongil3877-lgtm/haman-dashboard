@@ -1,3 +1,5 @@
 streamlit
 pandas
 plotly
+cryptography
+psycopg[binary]>=3.2,<4

@@ -295,12 +295,12 @@ st.sidebar.markdown("""
 
 menu = st.sidebar.radio(
     "메뉴 선택",
-    ["🏠 Control Tower", "📊 KPI 상세", "🦺 Safety / APW · TBM", "🎓 안전 교육", "📦 운영 실적"]
+    ["🏠 Control Tower", "📊 KPI 상세", "🦺 Safety / APW · TBM", "🎓 안전 교육", "🚚 운수종사자 보수교육", "📦 운영 실적"]
 )
 
 st.sidebar.markdown("---")
 if st.sidebar.button("로그아웃", use_container_width=True):
-    st.session_state["authenticated"] = False
+    st.session_state.clear()
     st.rerun()
 
 # --- [메뉴 1] 홈 및 대시보드 ---
@@ -315,6 +315,8 @@ if menu == "🏠 Control Tower":
     </div>
     """, unsafe_allow_html=True)
     
+    from refresher import render_training
+    render_training(compact=True)
     kpi_df, is_live, error_msg = load_kpi_data()
     
     notice_df = load_notice_data()
@@ -573,6 +575,10 @@ elif menu == "🦺 Safety / APW · TBM":
                     st.rerun()
 
 # --- [메뉴 2] 안전 교육 ---
+elif menu == "🚚 운수종사자 보수교육":
+    from refresher import render_training
+    render_training()
+
 elif menu == "🎓 안전 교육":
     st.markdown("### 📺 연월별 안전 보건 교육")
     st.markdown("---")
