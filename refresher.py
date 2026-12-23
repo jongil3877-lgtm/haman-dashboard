@@ -24,6 +24,36 @@ def today():
     return datetime.now(ZoneInfo('Asia/Seoul')).date()
 
 
+NAMED_ROSTER = '65e7d35b603d3133743134dcc326fbb4bc068e188ab800c2107543ba3d50797b'
+
+
+def driver_names(run,year):
+    result={}
+    for v,name in run('SELECT vehicle,name FROM hpc_drivers WHERE yr<=? ORDER BY yr',(year,)):
+        result[v]=name
+    return result
+
+
+def set_name(run,year,v,name):
+    if not re.fullmatch(r'[가-힣A-Za-z .·-]{1,40}',name) or not name.strip():
+        raise ValueError('성명을 확인하세요.')
+    run('''INSERT INTO hpc_drivers VALUES (?,?,?) ON CONFLICT(yr,vehicle)
+           DO UPDATE SET name=excluded.name''',(year,v,name.strip()))
+
+
+def import_roster(run,data,only_names=False):
+    if hashlib.sha256(data).hexdigest()==NAMED_ROSTER:
+        roster=list(csv.reader(io.StringIO(data.decode('utf-8-sig'))))[1:]
+        if not only_names:
+            initialize(run,[(v,s,d,m) for v,n,s,d,m in roster])
+        for v,name,*_ in roster:
+            run('INSERT INTO hpc_drivers VALUES (2026,?,?) ON CONFLICT DO NOTHING',(v,name))
+    elif only_names:
+        raise ValueError('성명이 포함된 2026년 차량명단 CSV 원본을 선택하세요.')
+    else:
+        initialize(run,read_roster(data))
+
+
 def read_roster(data):
     # Restrict the import to the original, minimized 2026 roster.
     if hashlib.sha256(data).hexdigest() != "6cd36fc2b3bc23622c4fcfb30ff7db8cff7cb63225ee5d773e2a8fafee30d475":
@@ -60,6 +90,8 @@ def database():
                 yr INTEGER, vehicle TEXT, status TEXT NOT NULL, finished TEXT NOT NULL,
                 note TEXT NOT NULL, ext TEXT NOT NULL, attachment BYTEA NOT NULL,
                 rev INTEGER NOT NULL, PRIMARY KEY(yr,vehicle))''')
+            run('''CREATE TABLE IF NOT EXISTS hpc_drivers(
+                yr INTEGER, vehicle TEXT, name TEXT NOT NULL, PRIMARY KEY(yr,vehicle))''')
             yield run
     finally:
         db.close()
@@ -110,13 +142,18 @@ def export_data(run, cipher):
     items=[]
     for year,v,state,day,note,ext,data in run('SELECT yr,vehicle,status,finished,note,ext,attachment FROM hpc_training'):
         items.append([year,v,state,day,note,ext,base64.b64encode(data).decode()])
-    return cipher.encrypt(json.dumps(items,ensure_ascii=False).encode())
+    names=run('SELECT yr,vehicle,name FROM hpc_drivers').fetchall()
+    return cipher.encrypt(json.dumps({'records':items,'names':names},ensure_ascii=False).encode())
 
 
 def restore(run, cipher, blob):
     if run('SELECT count(*) FROM hpc_training WHERE rev>0').fetchone()[0]:
         raise ValueError('기존 수정 내역이 있어 복원을 중단했습니다. 초기 상태에서만 복원 가능합니다.')
     items=json.loads(cipher.decrypt(blob))
+    if isinstance(items,dict):
+        for y,v,name in items['names']:
+            set_name(run,y,v,name)
+        items=items['records']
     if not items:
         raise ValueError('빈 백업입니다.')
     for year,v,state,day,note,ext,encoded in items:
@@ -145,7 +182,7 @@ def summary(year,done,missing,exempt,certs):
         st.caption(f'교육 대상 {target}대 · 면제 제외　|　수료증 등록 {certs}건　|　차량별 관리는 왼쪽 운수종사자 보수교육 메뉴')
 
 
-def editor(year, row):
+def editor(year, row, name):
     v,state,day,note,ext,rev=row
     tag=f'{year}_{v}_{rev}'
     st.markdown(f'#### {v} 차량 · {year}년')
@@ -160,11 +197,12 @@ def editor(year, row):
         st.download_button('등록 수료증 내려받기',existing,f'{year}_{v}.{ext}',key='down'+tag)
     completed=state=='이수'
     st.caption(f'저장된 교육 상태 · {state}   {day}')
+    updated_name=st.text_input('성명',name,key='name_'+tag,max_chars=40)
     memo=st.text_input('메모',note,max_chars=150,key='memo'+tag,placeholder='면제 사유나 확인사항 등')
     file=st.file_uploader('수료증 첨부 또는 교체 · PDF / JPG / PNG · 5MB 이하',
                           type=['pdf','png','jpg','jpeg'],disabled=not completed,key='file'+tag)
     remove=bool(ext) and st.checkbox('기존 수료증 삭제',key='remove'+tag)
-    if st.button('수료증·메모 저장',type='primary',key='save'+tag):
+    if st.button('성명·수료증·메모 저장',type='primary',key='save'+tag):
         if remove:
             ext,existing='',b''
         if file and completed:
@@ -174,7 +212,9 @@ def editor(year, row):
         with database() as run:
             fill_year(run,year)
             save(run,year,v,state,day,memo,ext,existing,rev)
-        refresh(f'{year}년 {v} 차량의 수료증·메모를 저장했습니다.')
+            if updated_name.strip()!=name:
+                set_name(run,year,v,updated_name)
+        refresh(f'{year}년 {v} 차량 정보를 저장했습니다.')
 
 
 def manage(year):
@@ -183,10 +223,13 @@ def manage(year):
     with st.expander('차량 추가'):
         with st.form(f'add_{year}'):
             v=st.text_input('차량번호 뒤 4자리',max_chars=4)
+            name=st.text_input('승무원 성명',max_chars=40)
             if st.form_submit_button('미이수 차량 추가'):
                 with database() as run:
                     fill_year(run,year)
                     save(run,year,v.strip(),'미이수','','','',b'',None)
+                    if name.strip():
+                        set_name(run,year,v.strip(),name)
                 refresh('차량을 추가했습니다.')
     backup_panel()
 
@@ -263,20 +306,21 @@ def update_grid(run,year,subset,edits):
     return len(changes)
 
 
-def grid(year,subset):
+def grid(year,subset,names):
     st.markdown(f'**{year}년 차량별 현황 · {len(subset)}대**')
     st.caption('차량 행에서 교육 상태를 선택하고 이수일을 입력하거나 달력에서 고르세요. 연도나 검색 조건을 바꾸기 전에 저장하세요.')
     version=hashlib.sha256(repr(subset).encode()).hexdigest()[:20]
     edits={}
     with st.form(f'rt_grid_{year}_{version}',enter_to_submit=False):
-        widths=[1.1,1.8,2.3,1.1]
-        for col,label in zip(st.columns(widths),['차량번호','교육 상태','이수일','수료증']):
+        widths=[1.1,1.1,1.8,2.3,1.1]
+        for col,label in zip(st.columns(widths),['차량번호','성명','교육 상태','이수일','수료증']):
             col.markdown(f'**{label}**')
         with st.container(height=465,border=False):
             for v,state,day,note,ext,rev in subset:
-                a,b,c,d=st.columns(widths,vertical_alignment='center')
+                a,n,b,c,d=st.columns(widths,vertical_alignment='center')
                 tag=f'rt_{year}_{v}_{rev}'
                 a.markdown(f'**{v}**')
+                n.write(names.get(v,'—'))
                 selected=b.selectbox(f'{v} 교육 상태',STATES,index=STATES.index(state),
                                      key=tag+'_status',label_visibility='collapsed')
                 finished=c.date_input(f'{v} 이수일',value=date.fromisoformat(day) if day else None,
@@ -311,6 +355,7 @@ def _render(compact):
             year=st.selectbox('조회 연도',choices,index=choices.index(year),
                               format_func=lambda y:f'{y}년',key='rt_year')
         rows=projected(run,year)
+        names=driver_names(run,year) if not compact else {}
     if not rows:
         if year==2026:
             summary(year,25,0,16,0)
@@ -318,11 +363,11 @@ def _render(compact):
             summary(year,0,41,0,0)
         st.caption('2026년 엑셀 집계 기준 · 저장된 차량 명단이 없습니다.')
         if not compact:
-            st.info('처음 사용한다면 2026년 차량명단 CSV를 한 번만 불러오세요. 기존 백업이 있다면 아래에서 복원할 수 있습니다.')
+            st.info('처음 사용한다면 성명 포함 차량명단 CSV를 한 번만 불러오세요. 기존 백업이 있다면 아래에서 복원할 수 있습니다.')
             roster=st.file_uploader('2026년 차량명단 불러오기',type=['csv'])
             if roster:
                 with database() as run:
-                    initialize(run,read_roster(roster.getvalue()))
+                    import_roster(run,roster.getvalue())
                 refresh('차량 41대를 등록했습니다.')
             backup_panel()
         return
@@ -330,20 +375,28 @@ def _render(compact):
             sum(r[1]=='면제' for r in rows),sum(bool(r[4]) for r in rows))
     if compact:
         return
+    if any(v not in names for v,*_ in rows):
+        with st.expander('성명 일괄 등록 · 기존 이수 내역 유지',expanded=not names):
+            st.caption('2026년 성명 포함 CSV에서 차량번호가 일치하는 승무원 이름을 추가합니다. 기존 성명과 교육 기록은 유지됩니다.')
+            roster=st.file_uploader('성명 포함 차량명단',type=['csv'],key='rt_names')
+            if roster and st.button('성명만 반영'):
+                with database() as run:
+                    import_roster(run,roster.getvalue(),only_names=True)
+                refresh('승무원 성명을 반영했습니다.')
     left,right=st.columns(2)
-    q=left.text_input('차량번호 검색',placeholder='뒤 4자리',key=f'rt_search{year}').strip()
+    q=left.text_input('차량번호·성명 검색',placeholder='뒤 4자리 또는 승무원 이름',key=f'rt_search{year}').strip()
     state=right.selectbox('상태 필터',['전체',*STATES,'이수 · 수료증 없음'],key=f'rt_filter{year}')
-    subset=[r for r in rows if q in r[0] and (state=='전체' or state==r[1] or
+    subset=[r for r in rows if (q in r[0] or q.casefold() in names.get(r[0],'').casefold()) and (state=='전체' or state==r[1] or
             (state=='이수 · 수료증 없음' and r[1]=='이수' and not r[4]))]
     if not subset:
         st.info('조건에 맞는 차량이 없습니다.')
     else:
-        grid(year,subset)
+        grid(year,subset,names)
     if subset:
-        with st.expander('수료증 관리 · 메모'):
+        with st.expander('성명 · 수료증 관리 · 메모'):
             options={r[0]:r for r in subset}
-            chosen=st.selectbox('관리할 차량',list(options),key=f'edit{year}')
-            editor(year,options[chosen])
+            chosen=st.selectbox('관리할 차량',list(options),format_func=lambda v:v+' · '+names.get(v,'—'),key=f'edit{year}')
+            editor(year,options[chosen],names.get(chosen,''))
     manage(year)
 
 
