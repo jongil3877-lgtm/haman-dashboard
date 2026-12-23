@@ -3,7 +3,8 @@ from contextlib import contextmanager
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
 from pathlib import Path
-import base64, json, os, re, sqlite3
+import base64, json, os, re, sqlite3, hashlib, time
+import pandas as pd
 from cryptography.fernet import Fernet, InvalidToken
 import streamlit as st
 
@@ -50,6 +51,8 @@ def database():
                 yr INTEGER, vehicle TEXT, status TEXT NOT NULL, finished TEXT NOT NULL,
                 note TEXT NOT NULL, ext TEXT NOT NULL, attachment BYTEA NOT NULL,
                 rev INTEGER NOT NULL, PRIMARY KEY(yr,vehicle))''')
+            run("""CREATE TABLE IF NOT EXISTS hpc_training_admin(
+                id INTEGER PRIMARY KEY, salt BYTEA NOT NULL, wrapped BYTEA NOT NULL)""")
             yield run
     finally:
         db.close()
@@ -104,7 +107,7 @@ def export_data(run, cipher):
 
 
 def restore(run, cipher, blob):
-    if run('SELECT count(*) FROM hpc_training WHERE rev>0 OR yr<>2026').fetchone()[0]:
+    if run('SELECT count(*) FROM hpc_training WHERE rev>0').fetchone()[0]:
         raise ValueError('기존 수정 내역이 있어 복원을 중단했습니다. 초기 상태에서만 복원 가능합니다.')
     items=json.loads(cipher.decrypt(blob))
     if not items:
@@ -135,7 +138,7 @@ def summary(year,done,missing,exempt,certs):
         st.caption(f'교육 대상 {target}대 · 면제 제외　|　수료증 등록 {certs}건　|　차량별 관리는 왼쪽 운수종사자 보수교육 메뉴')
 
 
-def editor(year, row, cipher):
+def editor(year, row):
     v,state,day,note,ext,rev=row
     tag=f'{year}_{v}_{rev}'
     st.markdown(f'#### {v} 차량 · {year}년')
@@ -168,6 +171,7 @@ def editor(year, row, cipher):
             ext='jpg' if ext=='jpeg' else ext
             existing=file.getvalue()
         with database() as run:
+            fill_year(run,year)
             save(run,year,v,status,new_date.isoformat() if new_date and completed else '',memo,ext,existing,rev)
         refresh(f'{year}년 {v} 차량을 {status} 상태로 저장했습니다.')
 
@@ -175,22 +179,14 @@ def editor(year, row, cipher):
 def manage(year,rows,cipher):
     if not setting('TRAINING_DATABASE_URL'):
         st.warning('서버 임시 저장소 사용 중입니다. 재배포·서버 초기화에 대비해 변경 후 암호화 백업을 내려받으세요.')
-    with st.expander('연도별 차량 등록 · 이전 연도 명단 복사',expanded=not rows):
+    with st.expander('차량 추가'):
         with st.form(f'add_{year}'):
             v=st.text_input('차량번호 뒤 4자리',max_chars=4)
             if st.form_submit_button('미이수 차량 추가'):
                 with database() as run:
+                    fill_year(run,year)
                     save(run,year,v.strip(),'미이수','','','',b'',None)
                 refresh('차량을 추가했습니다.')
-        if year>2026:
-            st.caption('이전 연도 차량번호만 복사합니다. 기존 기록은 유지하며 새 차량은 모두 미이수로 시작합니다.')
-            if st.button(f'{year-1}년 명단 가져오기'):
-                with database() as run:
-                    prev=records(run,year-1)
-                    if not prev:
-                        raise ValueError('이전 연도 명단이 없습니다.')
-                    initialize(run,[(r[0],'미이수','','') for r in prev],year)
-                refresh('이전 연도 명단을 반영했습니다.')
     with st.expander('전체 연도 백업 및 복원'):
         st.caption('수료증까지 포함됩니다. 관리자 키와 별도로 안전하게 보관하세요. 복원은 초기 상태에서만 가능합니다.')
         if st.button('암호화 백업 만들기'):
@@ -205,53 +201,179 @@ def manage(year,rows,cipher):
             refresh('백업을 복원했습니다.')
 
 
+def projected(run,year):
+    # Never create records while browsing. Merge partial years without replacing edits.
+    stored={r[0]:r for r in records(run,year)}
+    for (v,) in run('SELECT DISTINCT vehicle FROM hpc_training WHERE yr<?',(year,)):
+        stored.setdefault(v,(v,'미이수','','','',0))
+    return sorted(stored.values(),key=lambda r:(STATES.index(r[1]),r[0]))
+
+
+def fill_year(run,year):
+    if year>2026:
+        initialize(run,[(r[0],'미이수','','') for r in projected(run,year)],year)
+
+
+def wrapping_key(password,salt):
+    raw=hashlib.scrypt(password.encode(),salt=salt,n=32768,r=8,p=1,dklen=32,maxmem=67108864)
+    return Fernet(base64.urlsafe_b64encode(raw))
+
+
+def enroll(file,pwd,confirm):
+    if not file or file.size>8192:
+        raise ValueError('기존 관리자키 TXT 파일을 선택하세요.')
+    match=re.search(rb'(?m)^([A-Za-z0-9_-]{43}=)\s*$',file.getvalue())
+    if not match:
+        raise ValueError('발급된 관리자키 파일을 확인하세요.')
+    key=match[1].decode()
+    _,seed=unlock(key)
+    if len(pwd.strip())<10 or pwd!=confirm or pwd==setting('APP_PASSWORD'):
+        raise ValueError('공용 접속 암호와 다른 10자 이상의 비밀번호를 두 번 동일하게 입력하세요.')
+    salt=os.urandom(16)
+    wrapped=wrapping_key(pwd,salt).encrypt(key.encode())
+    with database() as run:
+        initialize(run,seed)
+        run("""INSERT INTO hpc_training_admin VALUES (1,?,?) ON CONFLICT(id)
+               DO UPDATE SET salt=excluded.salt,wrapped=excluded.wrapped""",(salt,wrapped))
+    return key
+
+
+def login(password):
+    if time.monotonic()<st.session_state.get('rt_retry',0):
+        raise ValueError('잠시 후 다시 시도하세요.')
+    with database() as run:
+        record=run('SELECT salt,wrapped FROM hpc_training_admin WHERE id=1').fetchone()
+    if not record:
+        raise ValueError('먼저 편집 비밀번호를 등록하세요.')
+    try:
+        return wrapping_key(password,bytes(record[0])).decrypt(bytes(record[1])).decode()
+    except InvalidToken:
+        st.session_state.rt_retry=time.monotonic()+3
+        raise ValueError('편집 비밀번호가 일치하지 않습니다.') from None
+
+
+def auth(configured,admin):
+    if admin:
+        if st.button('편집 종료'):
+            for k in ['rt_key','rt_epoch','rt_backup']:
+                st.session_state.pop(k,None)
+            st.rerun()
+        return
+    if configured:
+        with st.expander('관리자 편집'):
+            st.checkbox('편집 비밀번호를 잊으셨나요?',key='rt_reset')
+            with st.form('rt_edit_login',clear_on_submit=True):
+                password=st.text_input('편집 비밀번호',type='password')
+                if st.form_submit_button('편집 시작'):
+                    st.session_state.rt_key=login(password)
+                    st.session_state.rt_epoch=admin_epoch()
+                    st.rerun()
+    if configured and not st.session_state.get('rt_reset'):
+        return
+    with st.expander('편집 비밀번호 재설정' if configured else '최초 관리자 등록 · 기존 키 파일로 명단 연결'):
+        st.caption('관리자만 최초 1회 등록하세요. 기존 키를 복사할 필요 없이 발급 파일을 그대로 선택하면 됩니다.')
+        with st.form('rt_enroll',clear_on_submit=True):
+            file=st.file_uploader('HPC_보수교육_관리자키.txt',type=['txt'])
+            password=st.text_input('새 편집 비밀번호 · 10자 이상',type='password')
+            confirmation=st.text_input('새 편집 비밀번호 확인',type='password')
+            if st.form_submit_button('비밀번호 등록 및 편집 시작'):
+                st.session_state.rt_key=enroll(file,password,confirmation)
+                st.session_state.rt_epoch=admin_epoch()
+                st.rerun()
+
+
+def update_grid(run,year,subset,frame):
+    fill_year(run,year)
+    changed=0
+    for old,(_,new) in zip(subset,frame.iterrows()):
+        v,status,day,note,ext,rev=old
+        if new['차량번호']!=v:
+            raise ValueError('목록이 바뀌었습니다. 다시 조회해 주세요.')
+        if new['이수'] and new['면제']:
+            raise ValueError(f'{v} 차량의 이수와 면제 중 하나만 체크하세요.')
+        new_status='이수' if new['이수'] else ('면제' if new['면제'] else '미이수')
+        new_day='' if pd.isna(new['이수일']) else pd.Timestamp(new['이수일']).date().isoformat()
+        if new_status!='이수':
+            if new_day and new_day!=day:
+                raise ValueError(f'{v} 차량의 이수란을 체크하세요.')
+            new_day=''
+        if (status,day)==(new_status,new_day):
+            continue
+        if ext and new_status!='이수':
+            raise ValueError(f'{v} 차량은 아래 상세 수정에서 수료증 삭제를 확인한 후 변경하세요.')
+        try:
+            validate(year,v,new_status,new_day,note,'',b'')
+        except ValueError as e:
+            raise ValueError(f'{v} 차량 · {e}') from None
+        if not run("""UPDATE hpc_training SET status=?,finished=?,rev=rev+1
+                      WHERE yr=? AND vehicle=? AND rev=?""",(new_status,new_day,year,v,rev)).rowcount:
+            raise ValueError('다른 관리자가 수정했습니다. 새로고침 후 다시 입력해 주세요.')
+        changed+=1
+    return changed
+
+
+def grid(year,subset):
+    st.caption('이수에 체크하고 이수일을 입력한 뒤 저장하세요. 두 칸을 모두 해제하면 미이수로 저장됩니다.')
+    df=pd.DataFrame([{'차량번호':v,'이수':s=='이수','이수일':date.fromisoformat(d) if d else None,
+                      '면제':s=='면제','수료증':'첨부됨' if ext else '—','메모':note}
+                     for v,s,d,note,ext,_ in subset])
+    version=hashlib.sha256(repr(subset).encode()).hexdigest()[:20]
+    with st.form(f'rt_grid_{year}_{version}'):
+        edited=st.data_editor(df,hide_index=True,use_container_width=True,height=465,
+            disabled=['차량번호','수료증','메모'],key=f'rt_cells_{year}_{version}',
+            column_config={'이수일':st.column_config.DateColumn('이수일',format='YYYY-MM-DD',
+                min_value=date(year,1,1),max_value=date(year,12,31))})
+        if st.form_submit_button('이수 현황 저장',type='primary'):
+            with database() as run:
+                count=update_grid(run,year,subset,edited)
+            refresh(f'{year}년 차량 {count}대 변경 완료' if count else '변경 사항이 없습니다.')
+
+
+def admin_epoch():
+    with database() as run:
+        rec=run('SELECT salt FROM hpc_training_admin WHERE id=1').fetchone()
+        return bytes(rec[0]) if rec else None
+
+
 def _render(compact):
     admin=st.session_state.get('rt_key')
+    if admin and (not st.session_state.get('rt_epoch') or st.session_state.rt_epoch!=admin_epoch()):
+        for k in ('rt_key','rt_epoch','rt_backup'):
+            st.session_state.pop(k,None)
+        admin=None
     default=setting('TRAINING_KEY')
+    current=today().year
     if not compact:
         st.header('운수종사자 보수교육')
         if 'rt_message' in st.session_state:
             st.success(st.session_state.pop('rt_message'))
-        if admin:
-            if st.button('관리자 모드 종료'):
-                for k in ['rt_key','rt_backup']:
-                    st.session_state.pop(k,None)
-                st.rerun()
-        else:
-            with st.expander('관리자 모드 · 최초 명단 불러오기'):
-                with st.form('rt_login',clear_on_submit=True):
-                    key=st.text_input('보수교육 관리자 키',type='password')
-                    if st.form_submit_button('관리자 모드 열기'):
-                        unlock(key)
-                        st.session_state.rt_key=key.strip()
-                        st.rerun()
     with database() as run:
+        configured=bool(run('SELECT 1 FROM hpc_training_admin WHERE id=1').fetchone())
         if admin or default:
             cipher,seed=unlock(admin or default)
             if not run('SELECT 1 FROM hpc_training WHERE yr=2026 LIMIT 1').fetchone():
                 initialize(run,seed)
-        years=[r[0] for r in run('SELECT DISTINCT yr FROM hpc_training ORDER BY yr DESC').fetchall()]
-        if not years:
-            summary(2026,25,0,16,0)
-            st.caption('2026년 엑셀 기준 · 관리자가 최초 1회 관리자 키를 입력하면 차량별 내역이 열립니다.')
-            return
-        current=today().year
-        if compact:
-            year=max([y for y in years if y<=current] or years)
-        else:
-            choices=sorted(set(years)|set(range(2026,max(current+2,2028))),reverse=True)
-            year=st.selectbox('조회 연도',choices,index=choices.index(current if current in years else 2026),
+        years=[r[0] for r in run('SELECT DISTINCT yr FROM hpc_training').fetchall()]
+        choices=sorted(set(years)|set(range(2026,max(current+2,2028))))
+        year=max(2026,current)
+        if not compact:
+            year=st.selectbox('조회 연도',choices,index=choices.index(year),
                               format_func=lambda y:f'{y}년',key='rt_year')
-        rows=records(run,year)
+        rows=projected(run,year)
+    if not rows:
+        if year==2026:
+            summary(year,25,0,16,0)
+        else:
+            summary(year,0,41,0,0)
+        st.caption('2026년 원본 명단 기준 · 차량번호를 표시하려면 관리자가 최초 한 번 명단을 연결해 주세요.')
+        if not compact:
+            auth(configured,admin)
+        return
     summary(year,sum(r[1]=='이수' for r in rows),sum(r[1]=='미이수' for r in rows),
             sum(r[1]=='면제' for r in rows),sum(bool(r[4]) for r in rows))
     if compact:
         return
-    if admin:
-        manage(year,rows,cipher)
-    if not rows:
-        st.info('등록된 차량이 없습니다. 관리자가 차량을 추가하거나 전년도 명단을 가져올 수 있습니다.')
-        return
+    auth(configured,admin)
     left,right=st.columns(2)
     q=left.text_input('차량번호 검색',placeholder='뒤 4자리',key=f'rt_search{year}').strip()
     state=right.selectbox('상태 필터',['전체',*STATES,'이수 · 수료증 없음'],key=f'rt_filter{year}')
@@ -259,18 +381,20 @@ def _render(compact):
             (state=='이수 · 수료증 없음' and r[1]=='이수' and not r[4]))]
     if not subset:
         st.info('조건에 맞는 차량이 없습니다.')
-        return
-    st.markdown(f'**차량별 현황 · {len(subset)}대**')
-    st.dataframe([{'차량번호':v,'교육 상태':s,'이수일':day or '—',
-                   '수료증':'첨부됨' if ext else ('—' if s=='면제' else '미첨부'),
-                   **({'메모':note} if admin else {})} for v,s,day,note,ext,_ in subset],
-                 hide_index=True,use_container_width=True)
-    if admin:
-        options={r[0]:r for r in subset}
-        v=st.selectbox('관리할 차량',list(options),key=f'edit{year}')
-        editor(year,options[v],cipher)
+    elif admin:
+        if not setting('TRAINING_DATABASE_URL'):
+            st.caption('임시 저장소 사용 중 · 변경 후 아래에서 백업하세요.')
+        grid(year,subset)
+        with st.expander('수료증 첨부 · 차량별 상세 수정'):
+            options={r[0]:r for r in subset}
+            v=st.selectbox('관리할 차량',list(options),key=f'edit{year}')
+            editor(year,options[v])
     else:
-        st.caption('상태 변경과 수료증 첨부·다운로드는 관리자 모드에서 가능합니다.')
+        st.dataframe([{'차량번호':v,'교육 상태':s,'이수일':day or '—',
+                       '수료증':'첨부됨' if ext else ('—' if s=='면제' else '미첨부')}
+                      for v,s,day,note,ext,_ in subset],hide_index=True,use_container_width=True,height=465)
+    if admin:
+        manage(year,rows,cipher)
 
 
 def render_training(compact=False):
