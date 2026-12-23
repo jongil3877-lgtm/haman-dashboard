@@ -4,7 +4,6 @@ from datetime import datetime, date
 from zoneinfo import ZoneInfo
 from pathlib import Path
 import base64, json, os, re, sqlite3, hashlib, time
-import pandas as pd
 from cryptography.fernet import Fernet, InvalidToken
 import streamlit as st
 
@@ -151,19 +150,13 @@ def editor(year, row):
             return
         existing=bytes(result[0])
         st.download_button('등록 수료증 내려받기',existing,f'{year}_{v}.{ext}',key='down'+tag)
-    a,b=st.columns(2)
-    status=a.radio('교육 상태',STATES,index=STATES.index(state),horizontal=True,key='status'+tag)
-    completed=status=='이수'
-    new_date=b.date_input('이수일',value=date.fromisoformat(day) if day else None,
-                          min_value=date(year,1,1),max_value=date(year,12,31),
-                          disabled=not completed,key='day'+tag)
+    completed=state=='이수'
+    st.caption(f'저장된 교육 상태 · {state}   {day}')
     memo=st.text_input('메모',note,max_chars=150,key='memo'+tag,placeholder='면제 사유나 확인사항 등')
     file=st.file_uploader('수료증 첨부 또는 교체 · PDF / JPG / PNG · 5MB 이하',
                           type=['pdf','png','jpg','jpeg'],disabled=not completed,key='file'+tag)
     remove=bool(ext) and st.checkbox('기존 수료증 삭제',key='remove'+tag)
-    if not completed and state=='이수':
-        st.warning('이수 상태 해제 시 기존 이수일이 지워집니다. 첨부가 있다면 삭제 여부도 확인하세요.')
-    if st.button('변경 저장',type='primary',key='save'+tag):
+    if st.button('수료증·메모 저장',type='primary',key='save'+tag):
         if remove:
             ext,existing='',b''
         if file and completed:
@@ -172,8 +165,8 @@ def editor(year, row):
             existing=file.getvalue()
         with database() as run:
             fill_year(run,year)
-            save(run,year,v,status,new_date.isoformat() if new_date and completed else '',memo,ext,existing,rev)
-        refresh(f'{year}년 {v} 차량을 {status} 상태로 저장했습니다.')
+            save(run,year,v,state,day,memo,ext,existing,rev)
+        refresh(f'{year}년 {v} 차량의 수료증·메모를 저장했습니다.')
 
 
 def manage(year,rows,cipher):
@@ -282,57 +275,62 @@ def auth(configured,admin,first=False):
                 st.rerun()
 
 
-def update_grid(run,year,subset,frame):
-    fill_year(run,year)
-    changed=0
-    for old,(_,new) in zip(subset,frame.iterrows()):
-        v,status,day,note,ext,rev=old
-        if new['차량번호']!=v:
-            raise ValueError('목록이 바뀌었습니다. 다시 조회해 주세요.')
-        if new['이수'] and new['면제']:
-            raise ValueError(f'{v} 차량의 이수와 면제 중 하나만 체크하세요.')
-        new_status='이수' if new['이수'] else ('면제' if new['면제'] else '미이수')
-        new_day='' if pd.isna(new['이수일']) else pd.Timestamp(new['이수일']).date().isoformat()
+def update_grid(run,year,subset,edits):
+    changes=[]
+    for v,status,day,note,ext,rev in subset:
+        new_status,finished=edits[v]
+        new_day=finished.isoformat() if finished else ''
         if new_status!='이수':
             if new_day and new_day!=day:
-                raise ValueError(f'{v} 차량의 이수란을 체크하세요.')
+                raise ValueError(f'{v} 차량 · 교육 상태에서 이수를 선택하세요.')
             new_day=''
         if (status,day)==(new_status,new_day):
             continue
         if ext and new_status!='이수':
-            raise ValueError(f'{v} 차량은 아래 상세 수정에서 수료증 삭제를 확인한 후 변경하세요.')
+            raise ValueError(f'{v} 차량 · 아래 수료증 관리에서 기존 수료증 삭제 후 변경하세요.')
+        if new_status=='이수' and not new_day:
+            raise ValueError(f'{v} 차량 · 이수일을 입력하세요.')
         try:
             validate(year,v,new_status,new_day,note,'',b'')
         except ValueError as e:
             raise ValueError(f'{v} 차량 · {e}') from None
+        changes.append((new_status,new_day,year,v,rev))
+    if changes:
+        fill_year(run,year)
+    for args in changes:
         if not run("""UPDATE hpc_training SET status=?,finished=?,rev=rev+1
-                      WHERE yr=? AND vehicle=? AND rev=?""",(new_status,new_day,year,v,rev)).rowcount:
+                      WHERE yr=? AND vehicle=? AND rev=?""",args).rowcount:
             raise ValueError('다른 관리자가 수정했습니다. 새로고침 후 다시 입력해 주세요.')
-        changed+=1
-    return changed
+    return len(changes)
 
 
 def grid(year,subset,admin):
-    st.caption('이수에 체크하고 이수일을 입력한 뒤 저장하세요. 두 칸을 모두 해제하면 미이수로 저장됩니다.')
-    df=pd.DataFrame([{'차량번호':v,'이수':s=='이수','이수일':date.fromisoformat(d) if d else None,
-                      '면제':s=='면제','수료증':'첨부됨' if ext else '—','메모':note}
-                     for v,s,d,note,ext,_ in subset])
-    if not admin:
-        df=df.drop(columns=['메모'])
-    # Give the empty January roster an explicit date type for the browser editor.
-    df['이수일']=pd.to_datetime(df['이수일'])
-    version=hashlib.sha256(repr((subset,bool(admin))).encode()).hexdigest()[:20]
-    with st.form(f'rt_grid_{year}_{version}'):
-        edited=st.data_editor(df,hide_index=True,use_container_width=True,height=465,
-            disabled=['차량번호','수료증']+(['메모'] if admin else []),key=f'rt_cells_{year}_{version}',
-            column_config={'이수일':st.column_config.DateColumn('이수일',format='YYYY-MM-DD',
-                min_value=date(year,1,1),max_value=date(year,12,31))})
+    st.markdown(f'**{year}년 차량별 현황 · {len(subset)}대**')
+    st.caption('차량 행에서 교육 상태를 선택하고 이수일을 입력하거나 달력에서 고르세요. 연도나 검색 조건을 바꾸기 전에 저장하세요.')
+    version=hashlib.sha256(repr(subset).encode()).hexdigest()[:20]
+    edits={}
+    with st.form(f'rt_grid_{year}_{version}',enter_to_submit=False):
+        widths=[1.1,1.8,2.3,1.1]
+        for col,label in zip(st.columns(widths),['차량번호','교육 상태','이수일','수료증']):
+            col.markdown(f'**{label}**')
+        with st.container(height=465,border=False):
+            for v,state,day,note,ext,rev in subset:
+                a,b,c,d=st.columns(widths,vertical_alignment='center')
+                tag=f'rt_{year}_{v}_{rev}'
+                a.markdown(f'**{v}**')
+                selected=b.selectbox(f'{v} 교육 상태',STATES,index=STATES.index(state),
+                                     key=tag+'_status',label_visibility='collapsed')
+                finished=c.date_input(f'{v} 이수일',value=date.fromisoformat(day) if day else None,
+                                      min_value=date(year,1,1),max_value=date(year,12,31),
+                                      format='YYYY-MM-DD',key=tag+'_date',label_visibility='collapsed')
+                d.caption('첨부됨' if ext else ('미첨부' if state=='이수' else '—'))
+                edits[v]=(selected,finished)
         password=edit_password(admin,'multi_'+version)
-        if st.form_submit_button('이수 현황 저장',type='primary'):
+        if st.form_submit_button('이수 현황 저장',type='primary',use_container_width=True):
             try:
                 authorize_save(admin,password)
                 with database() as run:
-                    count=update_grid(run,year,subset,edited)
+                    count=update_grid(run,year,subset,edits)
             except ValueError as error:
                 st.error(str(error))
                 return
@@ -356,46 +354,6 @@ def authorize_save(admin,password):
             raise ValueError('관리자 설정이 변경되었습니다. 새로고침하세요.')
         st.session_state.rt_epoch=epoch
         st.session_state.rt_key=key
-
-
-def quick_edit(year,subset,admin):
-    options={r[0]:r for r in subset}
-    with st.container(border=True):
-        st.markdown(f'#### {year}년 차량별 이수 등록')
-        v=st.selectbox('차량 선택',list(options),key=f'pick_{year}',
-                       format_func=lambda x:f'{x}  ·  {options[x][1]}')
-        _,state,day,note,ext,rev=options[v]
-        tag=f'{year}_{v}_{rev}_{bool(admin)}'
-        with st.form('single_'+tag):
-            a,b,c=st.columns([1,2,1])
-            done=a.checkbox('이수',value=state=='이수',key='done_'+tag)
-            finished=b.date_input('이수일',value=date.fromisoformat(day) if day else None,
-                                  min_value=date(year,1,1),max_value=date(year,12,31),
-                                  format='YYYY-MM-DD',key='finished_'+tag)
-            exempt=c.checkbox('면제',value=state=='면제',key='exempt_'+tag)
-            st.caption('이수에 체크하고 실제 교육일을 입력하세요. 두 체크를 모두 해제하면 미이수로 저장됩니다.')
-            password=edit_password(admin,'one_'+tag)
-            if st.form_submit_button(f'{v} 차량 저장',type='primary'):
-                try:
-                    if done and exempt:
-                        raise ValueError('이수 또는 면제 중 하나만 선택하세요.')
-                    if done and not finished:
-                        raise ValueError('이수일을 입력하세요.')
-                    if not done and finished and finished.isoformat()!=day:
-                        raise ValueError('이수일을 입력하셨습니다. 이수에 체크해 주세요.')
-                    target='이수' if done else ('면제' if exempt else '미이수')
-                    new_day=finished.isoformat() if done else ''
-                    if (state,day)==(target,new_day):
-                        st.info('변경된 내용이 없습니다.')
-                        return
-                    authorize_save(admin,password)
-                    frame=pd.DataFrame([{'차량번호':v,'이수':done,'이수일':new_day or None,'면제':exempt}])
-                    with database() as run:
-                        update_grid(run,year,[options[v]],frame)
-                except ValueError as error:
-                    st.error(str(error))
-                    return
-                refresh(f'{year}년 {v} 차량 · {target} {new_day} 저장 완료')
 
 
 def admin_epoch():
@@ -434,7 +392,7 @@ def _render(compact):
             summary(year,25,0,16,0)
         else:
             summary(year,0,41,0,0)
-        st.caption('운수종사자 보수교육 메뉴에서 차량 명단을 연결하세요.' if compact else '현재는 원본 집계만 표시됩니다. 아래에서 관리자키 파일과 편집 비밀번호를 등록하면 차량 선택 · 이수 체크 · 이수일 입력란이 열립니다.')
+        st.caption('운수종사자 보수교육 메뉴에서 차량 명단을 연결하세요.' if compact else '현재는 원본 집계만 표시됩니다. 아래에서 관리자키 파일과 편집 비밀번호를 등록하면 차량별 교육 상태와 이수일 입력란이 열립니다.')
         if not compact:
             auth(configured,admin,first=True)
         return
@@ -451,25 +409,14 @@ def _render(compact):
             (state=='이수 · 수료증 없음' and r[1]=='이수' and not r[4]))]
     if not subset:
         st.info('조건에 맞는 차량이 없습니다.')
-    elif configured and st.radio('작업 방식',['차량별 등록','여러 대 일괄 수정'],horizontal=True,
-                                  label_visibility='collapsed',key='rt_work')=='여러 대 일괄 수정':
-        grid(year,subset,admin)
     else:
-        if configured:
-            quick_edit(year,subset,admin)
-        st.markdown(f'**{year}년 차량별 현황 · {len(subset)}대**')
-        st.dataframe([{'차량번호':v,'교육 상태':s,'이수일':day or '—',
-                       '수료증':'첨부됨' if ext else ('—' if s=='면제' else '미첨부')}
-                      for v,s,day,note,ext,_ in subset],hide_index=True,use_container_width=True,height=465)
+        grid(year,subset,admin)
     if configured:
         auth(configured,admin)
     if admin and subset:
-        with st.expander('수료증 첨부 · 차량별 상세 수정'):
+        with st.expander('수료증 관리 · 메모'):
             options={r[0]:r for r in subset}
-            v=st.session_state.get(f'pick_{year}')
-            if v not in options:
-                v=next(iter(options))
-            chosen=st.selectbox('관리할 차량',list(options),index=list(options).index(v),key=f'edit{year}_{v}')
+            chosen=st.selectbox('관리할 차량',list(options),key=f'edit{year}')
             editor(year,options[chosen])
     if admin:
         manage(year,rows,cipher)
