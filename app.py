@@ -315,8 +315,6 @@ if menu == "🏠 Control Tower":
     </div>
     """, unsafe_allow_html=True)
     
-    from refresher import render_training
-    render_training(compact=True)
     kpi_df, is_live, error_msg = load_kpi_data()
     
     notice_df = load_notice_data()
@@ -485,6 +483,10 @@ if menu == "🏠 Control Tower":
                     f.write(new_url.strip())
                 st.success("구글 시트 주소가 저장되었습니다! 화면이 새로고침됩니다.")
                 st.rerun()
+
+    st.divider()
+    from refresher import render_training
+    render_training(compact=True)
 
 # --- [메뉴] KPI 상세 ---
 elif menu == "📊 KPI 상세":
